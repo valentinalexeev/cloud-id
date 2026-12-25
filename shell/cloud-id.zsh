@@ -16,6 +16,9 @@ awsuse() {
   if [[ $? -ne 0 ]]; then
     if [[ $out == *InvalidClientTokenId* ]]; then
       echo "AWS[$1]: key is dead (InvalidClientTokenId). Not selecting it."; unset AWS_PROFILE; return 1
+    elif [[ ${CLOUD_ID_REMOTE:-${SSH_CONNECTION:-0}} != 0 ]]; then
+      # no local browser: cloud-id picks a device-code/paste login and prints clickable links
+      cloud-id refresh "aws:$1" || { unset AWS_PROFILE; return 1; }
     elif [[ -n $(aws configure get login_session --profile "$1" 2>/dev/null) ]]; then
       aws login --profile "$1"
     else

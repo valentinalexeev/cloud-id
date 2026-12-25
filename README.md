@@ -49,6 +49,24 @@ Identities are discovered automatically on every run. There is nothing to regist
 
 See the docstring at the top of `bin/cloud-id` for full details.
 
+## Remote shells and web terminals (SSH, Warpgate)
+
+cloud-id uses the profiles and credentials of the host it runs on. When that host is reached over
+SSH, `refresh` switches to logins that do not need a browser there, and wraps the printed URLs in
+OSC 8 hyperlinks so they are clickable even in web terminals that do not detect plain URLs.
+Force it with `--remote` or `CLOUD_ID_REMOTE=1` (e.g. after `sudo`), disable it with `CLOUD_ID_REMOTE=0`.
+
+| Cloud | Remote login | From a web terminal |
+|---|---|---|
+| AWS SSO | device code | yes |
+| AWS console login | `aws login --remote`, paste the code back | yes |
+| GCP, ADC | `--no-launch-browser`, paste the code back | yes |
+| OKD | needs `ssh -L 8280:localhost:8280` | no, use an SSH client |
+| OCI session | needs `ssh -L 8181:localhost:8181` | no, use an SSH client or an API key |
+
+tmux drops hyperlinks unless enabled: `set -as terminal-features ",*:hyperlinks"`.
+A bastion that records sessions also records the login URLs and any code you paste.
+
 ## OKD / OpenShift
 
 An OKD identity is a kubeconfig context whose user has a bearer token from `oc login`

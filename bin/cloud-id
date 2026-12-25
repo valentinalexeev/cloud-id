@@ -26,7 +26,7 @@
   cloud-id oci-env [--allow-break-glass] <profile>
                       validate the OCI profile and print shell `export`/`unset` lines for it
                       (used by `ociuse` in cloud-id.zsh)
-  cloud-id refresh [--dry-run] [target...]
+  cloud-id refresh [--dry-run] [--remote] [target...]
                       run the right login for every expired credential (interactive:
                       opens a browser). Targets: aws | gcp | adc | okd | oci | a profile name |
                       a GCP account | an OKD alias | oci:<profile> (needed when the name is also
@@ -35,7 +35,9 @@
                       skipped. OKD uses `oc login --web` and restores the previous global
                       current-context afterwards. OCI session profiles use
                       `oci session authenticate` (browser); API-key profiles cannot be
-                      refreshed.
+                      refreshed. Over SSH (or with --remote / CLOUD_ID_REMOTE=1; =0 disables)
+                      it uses logins that need no local browser where the CLI has one, and
+                      makes printed URLs clickable (OSC 8), e.g. in a web terminal.
 
 OKD identity = a kubeconfig context whose user has a bearer token (not an exec plugin or
 certificate, so GKE/EKS/kind are excluded). Alias = the cluster's `api.<alias>.` host label,
@@ -952,6 +954,84 @@ def adc_token_ok():
     return rc == 0 and bool(tok)
 
 
+# ---------------------------------------------------------------- remote logins (SSH, web terminals)
+
+OKD_CALLBACK_PORT = "8280"
+# An existing OSC 8 hyperlink (group 1, left alone) or a bare URL (group 2)
+_LINK_RE = re.compile(rb"(\x1b\]8;[^\x07\x1b]*(?:\x07|\x1b\\).*?\x1b\]8;;(?:\x07|\x1b\\))"
+                      rb"|(https?://[^\x00-\x20\x7f\"'<>]+)", re.S)
+_OPEN_URL_RE = re.compile(rb"h(?:t(?:t(?:p(?:s?(?::(?:/(?:/[^\x00-\x20\x7f\"'<>]*)?)?)?)?)?)?)?$")
+
+
+def is_remote(args=()):
+    """True when the browser is probably on another machine than this shell."""
+    forced = os.environ.get("CLOUD_ID_REMOTE")
+    if "--remote" in args:
+        return True
+    if forced:
+        return forced != "0"
+    return bool(os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_TTY"))
+
+
+def remote_login(cmd):
+    """Pure: adapt a login command to a host without a browser -> (cmd, hint)."""
+    if cmd[:3] == ["aws", "sso", "login"]:
+        return cmd + ["--use-device-code", "--no-browser"], ""
+    if cmd[:2] == ["aws", "login"]:
+        return cmd + ["--remote"], ""
+    if cmd[0] == "gcloud":
+        return cmd + ["--no-launch-browser"], ""
+    if "oc" in cmd:
+        port, cmd = OKD_CALLBACK_PORT, cmd + ["--callback-port", OKD_CALLBACK_PORT]
+    elif "oci" in cmd:
+        port = "8181"      # fixed by the oci CLI
+    else:
+        return cmd, ""
+    return cmd, (f"the browser is sent back to localhost:{port}: connect with "
+                 f"`ssh -L {port}:localhost:{port} ...` (not possible from a web terminal)")
+
+
+def linkify(data):
+    """Pure: wrap bare URLs in OSC 8 escapes, so terminals that do not detect URLs make them clickable."""
+    def wrap(m):
+        if m.group(1):
+            return m.group(1)
+        url = m.group(2).rstrip(b".,;:)]")
+        return b"\x1b]8;;" + url + b"\x1b\\" + url + b"\x1b]8;;\x1b\\" + m.group(2)[len(url):]
+    return _LINK_RE.sub(wrap, data)
+
+
+def run_login(cmd, links):
+    """Run an interactive login; with links, through a pty so its URLs can be made clickable."""
+    if not (links and os.isatty(0) and os.isatty(1)):
+        return subprocess.run(cmd).returncode  # inherits the terminal: browser/device-code prompts work
+    import fcntl
+    import pty
+    import select
+    import termios
+    sized = []
+
+    def read(fd):
+        if not sized:
+            sized.append(True)
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, fcntl.ioctl(1, termios.TIOCGWINSZ, b"\0" * 8))
+        data = os.read(fd, 4096)
+        # a URL may be split over reads: wait briefly for the rest of it
+        while data and _OPEN_URL_RE.search(data) and select.select([fd], [], [], 0.2)[0]:
+            try:
+                more = os.read(fd, 4096)
+            except OSError:
+                break
+            if not more:
+                break
+            data += more
+        if not data:
+            raise OSError("end of output")   # Python 3.9's pty.spawn waits on stdin forever otherwise
+        return linkify(data)
+
+    return os.waitstatus_to_exitcode(pty.spawn(cmd, read))
+
+
 def refresh(args):
     """Run the right login command for every expired credential."""
     dry = "--dry-run" in args
@@ -1046,6 +1126,16 @@ def refresh(args):
             print(YELLOW("! ") + nt)
         return 0
 
+    remote = is_remote(args)
+    if remote:
+        adapted = []
+        for label, cmd, ok in plan:
+            cmd, hint = remote_login(cmd)
+            adapted.append((label, cmd, ok))
+            if hint:
+                notes.append(f"{label.split(' (')[0]}: {hint}")
+        plan = adapted
+
     print(BOLD("refresh plan"))
     for label, cmd, _ in plan:
         print(f"  {label}\n    $ {' '.join(cmd)}")
@@ -1059,7 +1149,8 @@ def refresh(args):
     for label, cmd, ok in plan:
         print(BOLD(f"\n>> {label}"))
         try:
-            rc = subprocess.run(cmd).returncode  # inherits the terminal: browser/device-code prompts work
+            sys.stdout.flush()
+            rc = run_login(cmd, remote)
         finally:
             if label in post:
                 post[label]()
