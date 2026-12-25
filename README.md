@@ -26,6 +26,17 @@ Python 3.9+ (standard library only), zsh for the shell helpers, and the CLIs of 
     # in ~/.zshrc:
     source ~/.local/share/cloud-id/cloud-id.zsh
 
+## Profile detection
+
+Identities are discovered automatically on every run. There is nothing to register:
+
+- AWS: `~/.aws/config` and `~/.aws/credentials`
+- GCP: gcloud configurations in `~/.config/gcloud`, and accounts from `gcloud auth list`
+- OKD: token-based contexts in your kubeconfig
+- OCI: `~/.oci/config`
+
+`config.json` is optional. It only names your primary GCP account, break-glass identities and OKD aliases.
+
 ## Usage
 
     cloud-id                      # all profiles/configs, login status, warnings
@@ -78,3 +89,7 @@ profile, an unprefixed `admin` is refused).
 - Break-glass: none assumed. List profile names under `breakglass.oci`; `run` and `ociuse` then
   need `--allow-break-glass`, and `refresh` only refreshes them when named.
 - `cloud-id oci` also warns about private `.pem` files under `~/.oci` that no profile uses.
+
+## License
+
+MIT, see [LICENSE](LICENSE).
