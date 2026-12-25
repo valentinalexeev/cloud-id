@@ -1,0 +1,1313 @@
+#!/usr/bin/env python3
+"""cloud-id: read-only audit of AWS, GCP, OKD (OpenShift) and OCI (Oracle Cloud) identities.
+
+  cloud-id            full report (AWS profiles + GCP configs + OKD contexts + warnings)
+  cloud-id aws        AWS section only
+  cloud-id gcp        GCP section only
+  cloud-id okd        OKD section only
+  cloud-id oci        OCI section only
+  cloud-id whoami     what THIS shell will use right now (short)
+  cloud-id run [--login] [--allow-break-glass] [--quiet] <identity[,identity]> [--] <command...>
+                      run the command as-is under that identity. Identity = an AWS profile,
+                      a GCP config, an OKD alias/context, or an OCI profile (prefix
+                      aws:/gcp:/okd:/oci: if a name is ambiguous, e.g. 'default' or 'admin');
+                      combine: aws:acme-dev,gcp:acme-web,okd:east,oci:acme-oci. Sets
+                      AWS_PROFILE, or the gcloud config + quota/billing project, or
+                      OCI_CLI_PROFILE (+ OCI_CLI_AUTH=security_token for session profiles),
+                      or a KUBECONFIG override that selects the OKD context (HELM_KUBECONTEXT
+                      and KUBE_CTX too; the global current-context is never touched), clears
+                      conflicting variables, checks the login first (--login refreshes it), and
+                      refuses break-glass identities without --allow-break-glass. The command
+                      replaces cloud-id (exit codes, signals, TTY unchanged); the banner goes
+                      to stderr.
+  cloud-id okd-env [--allow-break-glass] <alias|context>
+                      validate the OKD identity and print the KUBECONFIG value for it (used by
+                      `okduse` in cloud-id.zsh)
+  cloud-id oci-env [--allow-break-glass] <profile>
+                      validate the OCI profile and print shell `export`/`unset` lines for it
+                      (used by `ociuse` in cloud-id.zsh)
+  cloud-id refresh [--dry-run] [target...]
+                      run the right login for every expired credential (interactive:
+                      opens a browser). Targets: aws | gcp | adc | okd | oci | a profile name |
+                      a GCP account | an OKD alias | oci:<profile> (needed when the name is also
+                      an AWS profile, e.g. admin). Root-capable AWS profiles (console login) are
+                      refreshed only when named. Dead/missing/unreachable credentials are
+                      skipped. OKD uses `oc login --web` and restores the previous global
+                      current-context afterwards. OCI session profiles use
+                      `oci session authenticate` (browser); API-key profiles cannot be
+                      refreshed.
+
+OKD identity = a kubeconfig context whose user has a bearer token (not an exec plugin or
+certificate, so GKE/EKS/kind are excluded). Alias = the cluster's `api.<alias>.` host label,
+or set "okd": {"aliases": {"<alias>": "<context>"}} in the config. Tokens are never read.
+  cloud-id adc-save <gcloud-config>
+                      copy the current ADC file to ~/.config/gcloud/adc/<config>.json
+                      (used by `gcpuse <config>` from cloud-id.zsh)
+
+OCI identity = a profile in ~/.oci/config (honors OCI_CLI_CONFIG_FILE). Kind `session` when it has
+security_token_file (`oci session authenticate`), else `api-key`. Key and token files are never
+opened. Break-glass profiles: "breakglass": {"oci": [...]} in the config (none are assumed).
+
+Never prints secrets. Makes only read-only calls (sts get-caller-identity,
+gcloud config/auth list, token refresh to test a login, oci os ns get).
+"""
+import configparser
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HOME = Path.home()
+AWS_CONFIG = Path(os.environ.get("AWS_CONFIG_FILE", HOME / ".aws" / "config"))
+AWS_CREDS = Path(os.environ.get("AWS_SHARED_CREDENTIALS_FILE", HOME / ".aws" / "credentials"))
+GCLOUD_DIR = Path(os.environ.get("CLOUDSDK_CONFIG", HOME / ".config" / "gcloud"))
+ADC_FILE = GCLOUD_DIR / "application_default_credentials.json"
+OCI_CONFIG = Path(os.environ.get("OCI_CLI_CONFIG_FILE", HOME / ".oci" / "config")).expanduser()
+
+CONF_FILE = Path(os.environ.get("CLOUD_ID_CONFIG", HOME / ".config" / "cloud-id" / "config.json"))
+
+
+def load_conf():
+    try:
+        return json.loads(CONF_FILE.read_text())
+    except Exception:
+        return {}
+
+
+# Break-glass identities (root logins) exist by design: annotate them, don't warn.
+_BG = load_conf().get("breakglass", {})
+BG_AWS = set(_BG.get("aws", []))
+BG_GCP = set(_BG.get("gcp", []))
+BG_OKD = set(_BG.get("okd", []))   # OKD context names, aliases or login names
+BG_OCI = set(_BG.get("oci", []))   # OCI profile names (none are assumed: the user decides)
+OKD_BG_USERS = {"kube:admin", "system:admin"}   # cluster-admin superusers: always break-glass
+# The one identity that should be used for everyday work in each cloud.
+PRIMARY = load_conf().get("primary", {})
+PRIMARY_GCP = PRIMARY.get("gcp")
+
+TTY = sys.stdout.isatty()
+
+
+def c(code, s):
+    return f"\033[{code}m{s}\033[0m" if TTY else s
+
+
+RED, GREEN, YELLOW, DIM, BOLD = (lambda s: c("31", s), lambda s: c("32", s),
+                                 lambda s: c("33", s), lambda s: c("2", s), lambda s: c("1", s))
+
+
+def run(cmd, env=None, timeout=30):
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, env=env,
+                           stdin=subprocess.DEVNULL, timeout=timeout)
+        return p.returncode, p.stdout.strip(), p.stderr.strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]} not found"
+
+
+def table(rows, headers):
+    widths = [max(len(re.sub(r"\033\[[0-9;]*m", "", str(r[i]))) for r in rows + [headers])
+              for i in range(len(headers))]
+
+    def fmt(r):
+        out = []
+        for i, cell in enumerate(r):
+            plain = re.sub(r"\033\[[0-9;]*m", "", str(cell))
+            out.append(str(cell) + " " * (widths[i] - len(plain)))
+        return "  ".join(out).rstrip()
+
+    print(fmt([BOLD(h) for h in headers]))
+    for r in rows:
+        print(fmt(r))
+
+
+# ---------------------------------------------------------------- AWS
+
+def aws_profiles():
+    profiles = {}
+    cfg = configparser.RawConfigParser()
+    cfg.read(AWS_CONFIG)
+    for sec in cfg.sections():
+        if sec == "default" or sec.startswith("profile "):
+            pass
+        else:
+            continue  # sso-session / services blocks are not profiles
+        name = "default" if sec == "default" else sec.replace("profile ", "", 1)
+        profiles.setdefault(name, {}).update(dict(cfg[sec]))
+    cr = configparser.RawConfigParser()
+    cr.read(AWS_CREDS)
+    for sec in cr.sections():
+        p = profiles.setdefault(sec, {})
+        if cr.has_option(sec, "aws_access_key_id"):
+            p["_key_id"] = cr.get(sec, "aws_access_key_id")
+        p["_static"] = cr.has_option(sec, "aws_secret_access_key")
+        p["_has_token"] = cr.has_option(sec, "aws_session_token")
+    return profiles
+
+
+def aws_kind(p):
+    if "sso_session" in p or "sso_start_url" in p:
+        return "sso"
+    if "login_session" in p:
+        return "console-login"
+    if p.get("_static"):
+        return "static-key" + ("+token" if p.get("_has_token") else "")
+    if "role_arn" in p:
+        return "assume-role"
+    if "credential_process" in p:
+        return "process"
+    return "none"
+
+
+def classify_aws_error(err, name, kind):
+    if "InvalidClientTokenId" in err:
+        return "DEAD", "key not recognised by AWS (deleted/rotated/other account)"
+    if "SignatureDoesNotMatch" in err:
+        return "BAD", "secret does not match key id"
+    if "AuthFailure" in err:
+        return "BAD", "auth failure"
+    low = err.lower()
+    if "unable to locate credentials" in low or kind == "none":
+        return "NOCREDS", "no credentials (region-only profile): remove it or add SSO"
+    if "expired" in low or "sso" in low or "login" in low or "refresh" in low:
+        fix = f"aws sso login --profile {name}" if kind == "sso" else f"aws login --profile {name}"
+        return "LOGIN", f"session expired -> {fix}"
+    if "unable to locate credentials" in low:
+        return "NOCREDS", "no credentials configured"
+    if err == "timeout":
+        return "TIMEOUT", "no response in 30s"
+    first = err.splitlines()[0] if err else "unknown error"
+    return "ERR", first[:90]
+
+
+def short_identity(arn):
+    if arn.endswith(":root"):
+        return "ROOT USER"
+    m = re.search(r":assumed-role/([^/]+)/", arn)
+    if m:
+        r = re.sub(r"^AWSReservedSSO_", "", m.group(1))
+        return "role " + re.sub(r"_[0-9a-f]{16}$", "", r)
+    m = re.search(r":user/(.+)$", arn)
+    if m:
+        return "user " + m.group(1)
+    return arn
+
+
+def aws_check(name, p):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("AWS_") or k in ("AWS_CONFIG_FILE", "AWS_SHARED_CREDENTIALS_FILE")}
+    env["AWS_PAGER"] = ""
+    rc, out, err = run(["aws", "sts", "get-caller-identity", "--profile", name,
+                        "--output", "json", "--cli-connect-timeout", "10"], env=env)
+    kind = aws_kind(p)
+    if rc == 0:
+        try:
+            d = json.loads(out)
+            return name, kind, "OK", d["Account"], short_identity(d["Arn"]), ""
+        except Exception:
+            return name, kind, "ERR", "", "", "unparseable response"
+    status, note = classify_aws_error(err, name, kind)
+    return name, kind, status, "", "", note
+
+
+def report_aws():
+    print(BOLD("\n== AWS =="))
+    if not shutil.which("aws"):
+        print(RED("aws CLI not found"))
+        return []
+    warnings = []
+    profiles = aws_profiles()
+    if not profiles:
+        print("no profiles")
+        return warnings
+
+    for var in ("AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_SECRET_ACCESS_KEY"):
+        if os.environ.get(var):
+            warnings.append(f"{var} is set in this shell: it OVERRIDES every profile")
+            break
+    cur = os.environ.get("AWS_PROFILE")
+    print(f"this shell: AWS_PROFILE={cur or '(unset -> implicit [default])'}")
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        results = list(ex.map(lambda kv: aws_check(*kv), sorted(profiles.items())))
+
+    # duplicate static keys
+    by_key = {}
+    for n, p in profiles.items():
+        if p.get("_key_id"):
+            by_key.setdefault(hashlib.sha256(p["_key_id"].encode()).hexdigest()[:8], []).append(n)
+    dup_of = {n: [m for m in names if m != n] for names in by_key.values() if len(names) > 1 for n in names}
+
+    rows = []
+    for name, kind, status, acct, ident, note in results:
+        col = GREEN if status == "OK" else (YELLOW if status == "LOGIN" else RED)
+        notes = []
+        if note:
+            notes.append(note)
+        if ident == "ROOT USER":
+            if name in BG_AWS:
+                notes.append("break-glass root (by design): ask before using")
+            else:
+                notes.append("root credentials: keep for break-glass only")
+                warnings.append(f"AWS profile '{name}' is the root user (mark it break-glass in {CONF_FILE} if intended)")
+        if kind.startswith("static-key") and status == "OK":
+            notes.append("long-lived key: prefer SSO")
+        if name in dup_of:
+            notes.append("same key id as: " + ", ".join(sorted(dup_of[name])))
+        if name == "default":
+            notes.append("used whenever no --profile/AWS_PROFILE")
+        mark = "*" if name == cur else " "
+        rows.append((mark + name, kind, col(status), acct or "-", ident or "-", "; ".join(notes)))
+    table(rows, ["PROFILE", "TYPE", "STATUS", "ACCOUNT", "IDENTITY", "NOTES"])
+
+    dead = [r[0] for r in results if r[2] == "DEAD"]
+    if dead:
+        warnings.append("AWS dead key in: " + ", ".join(dead) +
+                        " (remove from ~/.aws/credentials or replace)")
+    if "default" in profiles and any(r[0] == "default" and r[2] != "OK" for r in results):
+        warnings.append("AWS [default] does not work: any command without --profile will fail")
+    return warnings
+
+
+# ---------------------------------------------------------------- GCP
+
+def gcloud_json(args):
+    rc, out, err = run(["gcloud"] + args + ["--format=json"])
+    if rc != 0:
+        return None
+    try:
+        return json.loads(out)
+    except Exception:
+        return None
+
+
+def gcloud_configs():
+    """gcloud configurations read straight from disk (same shape as `gcloud config configurations list
+    --format=json`). The gcloud CLI takes 30-50 s to start on a loaded machine, which hit run()'s 30 s
+    timeout and made every config look missing ("unknown GCP config ... (have: )")."""
+    import configparser
+    base = Path(os.environ.get("CLOUDSDK_CONFIG") or Path.home() / ".config" / "gcloud")
+    try:
+        active = (base / "active_config").read_text().strip()
+    except OSError:
+        active = "default"
+    out = []
+    for f in sorted((base / "configurations").glob("config_*")):
+        cp = configparser.ConfigParser()
+        try:
+            cp.read(f)
+        except configparser.Error:
+            continue
+        name = f.name[len("config_"):]
+        props = {sec: dict(cp.items(sec)) for sec in cp.sections()}
+        out.append({"name": name, "is_active": name == active, "properties": props})
+    if out:
+        return out
+    return gcloud_json(["config", "configurations", "list"]) or []
+
+
+def token_ok(account):
+    rc, _, err = run(["gcloud", "auth", "print-access-token", f"--account={account}"], timeout=40)
+    if rc == 0:
+        return "OK", ""
+    if "reauth" in err.lower() or "invalid_grant" in err.lower() or "login" in err.lower():
+        return "LOGIN", f"gcloud auth login --account={account}"
+    return "ERR", (err.splitlines()[-1] if err else "failed")[:80]
+
+
+def adc_info():
+    path = Path(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", ADC_FILE))
+    info = {"path": path, "exists": path.exists()}
+    if not path.exists():
+        return info
+    try:
+        d = json.loads(path.read_text())
+    except Exception:
+        info["error"] = "unreadable"
+        return info
+    info["type"] = d.get("type")
+    info["quota_project"] = d.get("quota_project_id")
+    info["email"] = d.get("client_email") or d.get("account") or None
+    if d.get("type") == "authorized_user" and not info["email"]:
+        # ask Google whose token this is; token is never printed
+        rc, tok, _ = run(["gcloud", "auth", "application-default", "print-access-token"], timeout=40)
+        if rc == 0 and tok:
+            try:
+                url = "https://oauth2.googleapis.com/tokeninfo?" + urllib.parse.urlencode({"access_token": tok})
+                with urllib.request.urlopen(url, timeout=10) as r:
+                    info["email"] = json.load(r).get("email")
+            except Exception:
+                pass
+        else:
+            info["token_error"] = True
+    return info
+
+
+def effective_quota(adc):
+    """Quota/billing project client libraries will use: env override wins over the ADC file."""
+    env = os.environ.get("GOOGLE_CLOUD_QUOTA_PROJECT")
+    if env:
+        return env, "GOOGLE_CLOUD_QUOTA_PROJECT in this shell"
+    return adc.get("quota_project"), "ADC file"
+
+
+def report_gcp():
+    print(BOLD("\n== GCP =="))
+    if not shutil.which("gcloud"):
+        print(RED("gcloud not found"))
+        return []
+    warnings = []
+
+    bins = []
+    for d in os.environ.get("PATH", "").split(":"):
+        f = Path(d) / "gcloud"
+        if f.exists() and f.resolve() not in [b.resolve() for b in bins]:
+            bins.append(f)
+    if len(bins) > 1:
+        warnings.append("multiple gcloud installs on PATH: " + ", ".join(str(b) for b in bins))
+
+    configs = gcloud_configs()
+    auths = gcloud_json(["auth", "list"]) or []
+    accounts = [a["account"] for a in auths]
+    env_cfg = os.environ.get("CLOUDSDK_ACTIVE_CONFIG_NAME")
+    print(f"this shell: CLOUDSDK_ACTIVE_CONFIG_NAME={env_cfg or '(unset -> global active config)'}")
+
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        tokens = dict(zip(accounts, ex.map(token_ok, accounts)))
+        adc_future = ex.submit(adc_info)
+    adc = adc_future.result()
+
+    used = {}
+    for cfg in configs:
+        core = cfg.get("properties", {}).get("core", {})
+        used.setdefault(core.get("account"), []).append(cfg["name"])
+
+    print(BOLD("\nconfigurations"))
+    rows = []
+    active = None
+    for cfg in configs:
+        core = cfg.get("properties", {}).get("core", {})
+        acct, proj = core.get("account", "-"), core.get("project", "-")
+        is_act = cfg["name"] == env_cfg if env_cfg else cfg.get("is_active")
+        if is_act:
+            active = (cfg["name"], acct, proj)
+        st = tokens.get(acct, ("MISSING", ""))[0]
+        col = GREEN if st == "OK" else (YELLOW if st == "LOGIN" else RED)
+        notes = []
+        if len(used.get(acct, [])) > 1:
+            notes.append("same account as: " + ", ".join(n for n in used[acct] if n != cfg["name"]))
+        rows.append(("*" + cfg["name"] if is_act else " " + cfg["name"], acct, proj, col(st), "; ".join(notes)))
+    table(rows, ["CONFIG", "ACCOUNT", "PROJECT", "LOGIN", "NOTES"])
+
+    if PRIMARY_GCP:
+        if PRIMARY_GCP not in accounts:
+            warnings.append(f"GCP primary account {PRIMARY_GCP} is not logged in")
+        for cfg in configs:
+            core = cfg.get("properties", {}).get("core", {})
+            if core.get("account") != PRIMARY_GCP:
+                warnings.append(f"GCP config '{cfg['name']}' uses {core.get('account')}, not the primary {PRIMARY_GCP}")
+        glob_active = next((a["account"] for a in auths if a.get("status") == "ACTIVE"), None)
+        if glob_active and glob_active != PRIMARY_GCP:
+            warnings.append(f"GCP global active account is {glob_active}, not the primary {PRIMARY_GCP}")
+
+    print(BOLD("\ncredentialed accounts"))
+    rows = []
+    for a in accounts:
+        st, fix = tokens[a]
+        users = used.get(a, [])
+        col = GREEN if st == "OK" else YELLOW
+        if users:
+            used_by = ", ".join(users)
+        elif a in BG_GCP:
+            used_by = DIM("(break-glass root, no configuration by design)")
+        else:
+            used_by = DIM("(no configuration uses it)")
+            warnings.append(f"GCP account {a} is logged in but no configuration uses it")
+        rows.append((a, col(st), used_by, fix))
+    table(rows, ["ACCOUNT", "LOGIN", "USED BY CONFIG", "FIX"])
+
+    print(BOLD("\napplication default credentials (ADC: SDKs, Terraform, client libs)"))
+    if not adc["exists"]:
+        print(f"  none at {adc['path']}")
+    else:
+        who = adc.get("email") or "unknown (could not resolve)"
+        print(f"  file: {adc['path']}")
+        eq, src = effective_quota(adc)
+        print(f"  type: {adc.get('type')}  identity: {who}")
+        print(f"  quota/billing project: {eq or '-'}  (from {src})")
+        if "GOOGLE_APPLICATION_CREDENTIALS" in os.environ:
+            print(DIM("  (selected by GOOGLE_APPLICATION_CREDENTIALS in this shell)"))
+        if adc.get("token_error"):
+            warnings.append("GCP ADC token cannot be refreshed: run gcloud auth application-default login")
+        if active:
+            if PRIMARY_GCP and adc.get("email") and adc["email"] != PRIMARY_GCP:
+                warnings.append(f"GCP ADC identity ({adc['email']}) is not the primary {PRIMARY_GCP}")
+            if adc.get("email") and active[1] and adc["email"] != active[1]:
+                warnings.append(f"GCP ADC identity ({adc['email']}) differs from active gcloud account ({active[1]})")
+            if eq and active[2] and eq != active[2]:
+                warnings.append(f"GCP quota/billing project ({eq}, from {src}) differs from the active project ({active[2]}): "
+                                f"`gcpuse {active[0]}` makes quota follow the project")
+    return warnings
+
+
+# ---------------------------------------------------------------- OKD / OpenShift
+#
+# An OKD identity is a kubeconfig context whose user authenticates with a bearer token
+# (`oc login`) and not through an exec plugin (GKE/EKS) or certificates (kind). Tokens are
+# never read: `oc config view` redacts them and `oc whoami -t` is never called.
+#
+# `oc`/`kubectl` have no "context" environment variable, and `oc login`, `oc project` and
+# `oc config use-context` write the global current-context. So a per-process selection is a
+# tiny override kubeconfig that holds ONLY `current-context`, placed first in $KUBECONFIG:
+# the first file that sets current-context wins, everything else is read from the real config.
+
+KUBE_CACHE = HOME / ".cache" / "cloud-id" / "kube"
+OKD_REQUEST_TIMEOUT = "10s"
+
+
+def kube_base_chain():
+    """The user's real kubeconfig chain, without any override file written by cloud-id."""
+    env = os.environ.get("KUBECONFIG", "")
+    parts = [p for p in env.split(":") if p and not p.startswith(str(KUBE_CACHE))]
+    return ":".join(parts) or str(HOME / ".kube" / "config")
+
+
+def okd_build(cfg, aliases=None):
+    """Pure: parse `oc config view -o json` into OKD contexts, each with an alias."""
+    clusters = {c["name"]: c.get("cluster", {}) for c in cfg.get("clusters") or []}
+    users = {u["name"]: u.get("user", {}) for u in cfg.get("users") or []}
+    found = []
+    for c in cfg.get("contexts") or []:
+        ctx = c.get("context", {})
+        u = users.get(ctx.get("user"), {})
+        if "token" not in u or "exec" in u or "auth-provider" in u:
+            continue
+        found.append({"name": c["name"], "user": ctx.get("user", ""),
+                      "server": clusters.get(ctx.get("cluster"), {}).get("server", ""),
+                      "namespace": ctx.get("namespace") or "", "alias": None})
+    groups = {}                      # one identity = (server, user); contexts differ only by namespace
+    for c in found:
+        groups.setdefault((c["server"], c["user"]), []).append(c)
+    labels = {}
+    for server, user in groups:
+        host = urllib.parse.urlparse(server).hostname or server
+        m = re.match(r"api\.([^.]+)\.", host)
+        labels[(server, user)] = m.group(1) if m else host.split(".")[0]
+    seen = {}
+    for lab in labels.values():
+        seen[lab] = seen.get(lab, 0) + 1
+    for key, lab in labels.items():
+        alias = lab if seen[lab] == 1 else f"{lab}-{key[1].split('/')[0]}"
+        for c in groups[key]:
+            c["alias"] = alias
+    for alias, name in (aliases or {}).items():
+        for c in found:
+            if c["name"] == name:
+                for g in groups[(c["server"], c["user"])]:
+                    g["alias"] = alias
+    return found
+
+
+def okd_contexts():
+    rc, out, _ = run(["oc", "config", "view", "-o", "json"])
+    if rc != 0:
+        return []
+    try:
+        return okd_build(json.loads(out), load_conf().get("okd", {}).get("aliases"))
+    except Exception:
+        return []
+
+
+def okd_current():
+    rc, out, _ = run(["oc", "config", "current-context"])
+    return out if rc == 0 else ""
+
+
+def okd_lookup(name, ctxs):
+    """name = full context name or alias -> list of matching contexts (empty if none)."""
+    exact = [c for c in ctxs if c["name"] == name]
+    return exact or [c for c in ctxs if c["alias"] == name]
+
+
+def okd_pick(cands):
+    """Candidates of ONE identity (they differ by namespace): prefer the current context."""
+    cur = okd_current()
+    return next((c for c in cands if c["name"] == cur), sorted(cands, key=lambda c: c["name"])[0])
+
+
+def classify_okd_error(err):
+    low = err.lower()
+    if "x509" in low or "certificate" in low:
+        return "CERT", "TLS certificate not trusted by this machine"
+    if "unauthorized" in low or "must be logged in" in low or "you must be logged" in low:
+        return "LOGIN", "token expired or invalid"
+    if err == "timeout" or any(s in low for s in (
+            "unable to connect", "deadline exceeded", "no such host", "connection refused",
+            "i/o timeout", "network is unreachable", "no route to host", "timed out")):
+        return "UNREACHABLE", "cluster API not reachable (VPN? cluster down?); a login cannot fix this"
+    first = err.splitlines()[0] if err else "unknown error"
+    return "ERR", first[:90]
+
+
+def okd_is_breakglass(ctx, user):
+    return (user in OKD_BG_USERS or ctx["name"] in BG_OKD or ctx["alias"] in BG_OKD or user in BG_OKD)
+
+
+def okd_check(ctx):
+    """Read-only: `oc whoami` against exactly this context (never touches current-context)."""
+    rc, out, err = run(["oc", "--context", ctx["name"], f"--request-timeout={OKD_REQUEST_TIMEOUT}",
+                        "whoami"], timeout=30)
+    if rc == 0 and out:
+        return {"ctx": ctx, "status": "OK", "user": out.splitlines()[0], "note": ""}
+    status, note = classify_okd_error(err)
+    if status == "LOGIN":
+        note += f" -> cloud-id refresh {ctx['alias']}"
+    return {"ctx": ctx, "status": status, "user": "", "note": note}
+
+
+def okd_check_all(ctxs):
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(okd_check, ctxs))
+
+
+def report_okd():
+    print(BOLD("\n== OKD / OpenShift =="))
+    if not shutil.which("oc"):
+        print(RED("oc CLI not found"))
+        return []
+    ctxs = okd_contexts()
+    if not ctxs:
+        print("no token-based OpenShift contexts in the kubeconfig")
+        return []
+    warnings = []
+    cur = okd_current()
+    src = "this shell (KUBECONFIG override)" if os.environ.get("KUBECONFIG") else "global default"
+    print(f"current context: {cur or '-'} ({src})")
+    rows = []
+    for r in okd_check_all(ctxs):
+        ctx, st = r["ctx"], r["status"]
+        col = GREEN if st == "OK" else (YELLOW if st in ("LOGIN", "UNREACHABLE") else RED)
+        notes = [r["note"]] if r["note"] else []
+        if okd_is_breakglass(ctx, r["user"]):
+            if r["user"] in OKD_BG_USERS and ctx["alias"] not in BG_OKD and ctx["name"] not in BG_OKD:
+                warnings.append(f"OKD '{ctx['alias']}' logs in as {r['user']} (cluster-admin superuser): "
+                                f"mark it break-glass in {CONF_FILE} if intended")
+            notes.append("break-glass: ask before using")
+        host = urllib.parse.urlparse(ctx["server"]).hostname or ctx["server"]
+        rows.append((("*" if ctx["name"] == cur else " ") + ctx["alias"], host, r["user"] or "-",
+                     ctx["namespace"] or "-", col(st), "; ".join(notes)))
+    table(rows, ["ALIAS", "CLUSTER", "USER", "NAMESPACE", "STATUS", "NOTES"])
+    return warnings
+
+
+def okd_override(ctx_name):
+    """Write (idempotently) the secret-free override kubeconfig for a context; return its path."""
+    KUBE_CACHE.mkdir(parents=True, exist_ok=True)
+    KUBE_CACHE.chmod(0o700)
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "_", ctx_name)[:50]
+    path = KUBE_CACHE / f"{slug}-{hashlib.sha256(ctx_name.encode()).hexdigest()[:8]}.yaml"
+    path.write_text(f"apiVersion: v1\nkind: Config\ncurrent-context: {json.dumps(ctx_name)}\n")
+    path.chmod(0o600)
+    return path
+
+
+def okd_prepare(ctx, login=False, allow_bg=False):
+    """Check the OKD identity and return (env additions, banner text); exits via _die when unusable."""
+    r = okd_check(ctx)
+    if r["status"] == "LOGIN" and login:
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            refresh([ctx["name"]])
+        r = okd_check(ctx)
+    if r["status"] != "OK":
+        extra = f"; run `cloud-id refresh {ctx['alias']}` or pass --login" if r["status"] == "LOGIN" else ""
+        _die(f"OKD '{ctx['alias']}' ({ctx['name']}) is {r['status']}: {r['note']}{extra}", 1)
+    if okd_is_breakglass(ctx, r["user"]) and not allow_bg:
+        _die(f"OKD '{ctx['alias']}' logs in as {r['user']}, a break-glass identity; "
+             f"pass --allow-break-glass if you really mean it", 1)
+    path = okd_override(ctx["name"])
+    env = {"KUBECONFIG": f"{path}:{kube_base_chain()}",
+           "HELM_KUBECONTEXT": ctx["name"],      # helm
+           "KUBE_CTX": ctx["name"]}              # terraform kubernetes provider
+    host = urllib.parse.urlparse(ctx["server"]).hostname or ctx["server"]
+    return env, f"okd={ctx['alias']} ({r['user']}, {host}, namespace {ctx['namespace'] or '-'})"
+
+
+def okd_plan(ctxs, results, targets):
+    """Pure: which OKD logins `refresh` should run -> (plan [(label, cmd, ctx)], notes)."""
+    plan, notes, done = [], [], set()
+    broad = (not targets) or any(t in ("okd", "all") for t in targets)
+    base = ["env", f"KUBECONFIG={kube_base_chain()}"]
+    for r in results:
+        ctx = r["ctx"]
+        named = ctx["alias"] in targets or ctx["name"] in targets
+        if not (broad or named):
+            continue
+        if r["status"] != "LOGIN":
+            if named:
+                notes.append(f"OKD '{ctx['alias']}' is {r['status']}" +
+                             (": already OK" if r["status"] == "OK" else f": {r['note']}"))
+            continue
+        key = (ctx["server"], ctx["user"])
+        if key in done:
+            continue
+        done.add(key)
+        plan.append((f"OKD {ctx['alias']} ({ctx['server']}; browser login, current context is restored)",
+                     base + ["oc", "login", "--web", f"--server={ctx['server']}"], ctx))
+    return plan, notes
+
+
+# ---------------------------------------------------------------- OCI (Oracle Cloud)
+#
+# An OCI identity is a profile in ~/.oci/config. Two kinds: `api-key` (user + private key file,
+# long-lived) and `session` (security_token_file from `oci session authenticate`, short-lived;
+# the CLI needs --auth security_token / OCI_CLI_AUTH=security_token for these, otherwise it
+# reports the config as invalid). Key and token files are never opened: only their existence is
+# checked. The tenancy is OCI's billing boundary; it is shown for every profile.
+# The check is `oci os ns get`: it needs no IAM policy and works for any authenticated principal.
+
+OCI_KEEP_ENV = {"OCI_CLI_CONFIG_FILE", "OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING"}
+
+
+def oci_profiles(path=None):
+    """Pure-ish: profile name -> settings from the OCI config. [DEFAULT] values are inherited."""
+    cfg = configparser.RawConfigParser()
+    cfg.read(path or OCI_CONFIG)
+    names = list(cfg.sections()) + (["DEFAULT"] if cfg.defaults() else [])
+    out = {}
+    for n in names:
+        d = dict(cfg[n])
+        key_file = os.path.expanduser(d.get("key_file", ""))
+        tok_file = os.path.expanduser(d.get("security_token_file", ""))
+        out[n] = {"kind": "session" if tok_file else "api-key",
+                  "tenancy": d.get("tenancy", ""), "region": d.get("region", ""), "user": d.get("user", ""),
+                  "key_file": key_file, "token_file": tok_file,
+                  "key_ok": bool(key_file) and os.path.exists(key_file),
+                  "token_ok": bool(tok_file) and os.path.exists(tok_file)}
+    return out
+
+
+def oci_short(ocid):
+    return "…" + ocid[-8:] if ocid else "-"
+
+
+def classify_oci_error(err, kind):
+    low = err.lower()
+    if "session has expired" in low or "re-authenticate" in low or "token has expired" in low:
+        return "LOGIN", "session expired"
+    if "config file" in low and "invalid" in low or "config errors" in low:
+        return "BAD", "OCI config for this profile is invalid"
+    if ("key file" in low or "private key" in low or "no such file" in low) and \
+            ("not found" in low or "no such file" in low or "could not" in low or "cannot" in low):
+        return "NOCREDS", "key or token file is missing"
+    if err == "timeout" or any(s in low for s in (
+            "connecttimeout", "max retries exceeded", "failed to establish", "name resolution",
+            "temporary failure", "connection refused", "network is unreachable", "timed out",
+            "connectionerror", "no route to host", "nodename nor servname")):
+        return "UNREACHABLE", "OCI API not reachable (network/VPN?); a login cannot fix this"
+    if "notauthenticated" in low or "authentication failed" in low or "'status': 401" in low or "status: 401" in low:
+        if kind == "session":
+            return "LOGIN", "session rejected"
+        return "DEAD", "key not recognised by OCI (deleted/rotated/wrong user): a login cannot fix this"
+    first = err.splitlines()[0] if err else "unknown error"
+    return "ERR", first[:90]
+
+
+def oci_base_env():
+    env = {k: v for k, v in os.environ.items()
+           if not (k.startswith(("OCI_CLI_", "OCI_RESOURCE_PRINCIPAL")) and k not in OCI_KEEP_ENV)}
+    env["SUPPRESS_LABEL_WARNING"] = "True"
+    env["OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING"] = "True"
+    return env
+
+
+def oci_check(name, p):
+    """Read-only: one `oci os ns get` for exactly this profile. stdin is closed, so an expired
+    session cannot start the CLI's interactive re-authentication."""
+    kind = p["kind"]
+    base = {"name": name, "kind": kind, "tenancy": p["tenancy"], "region": p["region"],
+            "ns": "", "status": "", "note": ""}
+    if not p["tenancy"]:
+        return {**base, "status": "BAD", "note": "no tenancy in the profile"}
+    if kind == "api-key" and not p["key_ok"]:
+        return {**base, "status": "NOCREDS", "note": "key_file missing" if p["key_file"] else "no key_file in the profile"}
+    if kind == "session" and not p["token_ok"]:
+        return {**base, "status": "LOGIN", "note": f"token file missing -> cloud-id refresh oci:{name}"}
+    cmd = ["oci", "os", "ns", "get", "--profile", name, "--connection-timeout", "10", "--read-timeout", "20"]
+    if kind == "session":
+        cmd += ["--auth", "security_token"]
+    rc, out, err = run(cmd, env=oci_base_env(), timeout=45)
+    if rc == 0:
+        try:
+            return {**base, "status": "OK", "ns": json.loads(out)["data"]}
+        except Exception:
+            return {**base, "status": "ERR", "note": "unparseable response"}
+    status, note = classify_oci_error("\n".join(x for x in (out, err) if x), kind)   # the CLI splits its message across both
+    if status == "LOGIN":
+        note += f" -> cloud-id refresh oci:{name}"
+    return {**base, "status": status, "note": note}
+
+
+def oci_check_all(profiles):
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        return list(ex.map(lambda kv: oci_check(*kv), sorted(profiles.items())))
+
+
+def oci_orphan_keys(profiles, root=None):
+    """Private-key-looking .pem files under ~/.oci that no profile references (names only, never read)."""
+    root = root or OCI_CONFIG.parent
+    used = {p["key_file"] for p in profiles.values()}
+    found = []
+    for f in list(root.glob("*.pem")) + list(root.glob("*/*.pem")) + list(root.glob("*/*/*.pem")):
+        if "public" in f.name:
+            continue
+        if str(f) not in used:
+            found.append(f)
+    return sorted(found)
+
+
+def report_oci():
+    print(BOLD("\n== OCI (Oracle Cloud) =="))
+    if not shutil.which("oci"):
+        print(RED("oci CLI not found"))
+        return []
+    warnings = []
+    profiles = oci_profiles()
+    if not profiles:
+        print(f"no profiles in {OCI_CONFIG}")
+        return warnings
+    leaks = [k for k in ("OCI_CLI_USER", "OCI_CLI_KEY_FILE", "OCI_CLI_FINGERPRINT", "OCI_CLI_TENANCY",
+                         "OCI_CLI_AUTH", "OCI_CLI_REGION") if os.environ.get(k)]
+    if leaks:
+        warnings.append(f"{', '.join(leaks)} set in this shell: overrides the profile settings")
+    cur = os.environ.get("OCI_CLI_PROFILE")
+    print(f"this shell: OCI_CLI_PROFILE={cur or '(unset -> implicit [DEFAULT])'}")
+    rows = []
+    results = oci_check_all(profiles)
+    for r in results:
+        st, name = r["status"], r["name"]
+        col = GREEN if st == "OK" else (YELLOW if st in ("LOGIN", "UNREACHABLE") else RED)
+        notes = [r["note"]] if r["note"] else []
+        if name in BG_OCI:
+            notes.append("break-glass: ask before using")
+        if r["kind"] == "api-key" and st == "OK":
+            notes.append("long-lived key: prefer a session login")
+        if name == "DEFAULT":
+            notes.append("used whenever no --profile/OCI_CLI_PROFILE")
+        who = ("user " + oci_short(profiles[name]["user"])) if r["kind"] == "api-key" else "browser session"
+        rows.append((("*" if name == cur else " ") + name, r["kind"], col(st),
+                     (r["ns"] or "-") + " " + oci_short(r["tenancy"]), r["region"] or "-", who, "; ".join(notes)))
+    table(rows, ["PROFILE", "TYPE", "STATUS", "TENANCY (namespace, ocid)", "REGION", "IDENTITY", "NOTES"])
+    if "DEFAULT" in profiles and any(r["name"] == "DEFAULT" and r["status"] != "OK" for r in results):
+        warnings.append("OCI [DEFAULT] does not work: any command without --profile will fail")
+    dead = [r["name"] for r in results if r["status"] == "DEAD"]
+    if dead:
+        warnings.append("OCI key rejected for: " + ", ".join(dead) + " (replace the key or remove the profile)")
+    for f in oci_orphan_keys(profiles):
+        warnings.append(f"OCI private key {f} is not referenced by any profile (remove it if unused)")
+    return warnings
+
+
+def oci_is_breakglass(name):
+    return name in BG_OCI
+
+
+def oci_prepare(name, p, login=False, allow_bg=False):
+    """Check the OCI profile; return (vars to set, vars to remove, banner). Exits via _die when unusable."""
+    r = oci_check(name, p)
+    if r["status"] == "LOGIN" and login:
+        import contextlib
+        with contextlib.redirect_stdout(sys.stderr):
+            refresh([f"oci:{name}"])
+        r = oci_check(name, p)
+    if r["status"] != "OK":
+        extra = "; or pass --login" if r["status"] == "LOGIN" else ""
+        _die(f"OCI profile '{name}' is {r['status']}: {r['note']}{extra}", 1)
+    if oci_is_breakglass(name) and not allow_bg:
+        _die(f"OCI profile '{name}' is a break-glass identity; pass --allow-break-glass if you really mean it", 1)
+    sets = {"OCI_CLI_PROFILE": name}
+    if p["kind"] == "session":
+        sets["OCI_CLI_AUTH"] = "security_token"
+    pops = [k for k in os.environ
+            if k.startswith(("OCI_CLI_", "OCI_RESOURCE_PRINCIPAL")) and k not in OCI_KEEP_ENV and k not in sets]
+    banner = (f"oci={name} ({p['kind']}, tenancy {r['ns']} {oci_short(p['tenancy'])}, region {p['region'] or '-'}; "
+              f"billing = this tenancy)")
+    return sets, pops, banner
+
+
+def oci_plan(results, targets, aws_names=()):
+    """Pure: which OCI logins `refresh` should run -> (plan [(label, cmd, name)], notes).
+    Only session profiles can be refreshed; api-key profiles never. A bare name that is also an
+    AWS profile is not taken as an OCI target: write oci:<name>."""
+    plan, notes = [], []
+    broad = (not targets) or any(t in ("oci", "all") for t in targets)
+    for r in results:
+        name = r["name"]
+        named = f"oci:{name}" in targets or (name in targets and name not in aws_names)
+        if name in targets and name in aws_names and f"oci:{name}" not in targets:
+            notes.append(f"'{name}' is also an AWS profile: use oci:{name} to refresh the OCI one")
+        if not (broad or named):
+            continue
+        if r["status"] != "LOGIN":
+            if named:
+                notes.append(f"OCI '{name}' is {r['status']}" +
+                             (": already OK" if r["status"] == "OK" else f": {r['note']}"))
+            continue
+        if r["kind"] != "session":
+            if named:
+                notes.append(f"OCI '{name}' is an api-key profile: a login cannot fix it")
+            continue
+        if name in BG_OCI and not named:
+            notes.append(f"OCI '{name}' needs login but is break-glass: run `cloud-id refresh oci:{name}` to refresh it")
+            continue
+        region = r["region"]
+        # `env -u`: a shell left over from `ociuse` must not leak its profile/auth mode into the login
+        cmd = ["env", "-u", "OCI_CLI_PROFILE", "-u", "OCI_CLI_AUTH",
+               "oci", "session", "authenticate", "--profile-name", name]
+        cmd += ["--region", region] if region else []
+        cmd += ["--config-location", str(OCI_CONFIG)] if os.environ.get("OCI_CLI_CONFIG_FILE") else []
+        plan.append((f"OCI {name} (session login in the browser; rewrites the '{name}' profile and its token files)", cmd, name))
+    return plan, notes
+
+
+# ---------------------------------------------------------------- whoami
+
+def whoami():
+    prof = os.environ.get("AWS_PROFILE")
+    print(BOLD("AWS"))
+    if os.environ.get("AWS_ACCESS_KEY_ID"):
+        print(YELLOW("  env keys (AWS_ACCESS_KEY_ID) override profiles"))
+    name = prof or "default"
+    profiles = aws_profiles()
+    r = aws_check(name, profiles.get(name, {})) if shutil.which("aws") else None
+    if r:
+        _, kind, status, acct, ident, note = r
+        col = GREEN if status == "OK" else RED
+        print(f"  profile: {name}{'' if prof else ' (implicit)'}  [{kind}]")
+        print(f"  {col(status)}  account {acct or '-'}  {ident or '-'}  {note}")
+    print(BOLD("GCP"))
+    if shutil.which("gcloud"):
+        cfgs = gcloud_configs()
+        env_cfg = os.environ.get("CLOUDSDK_ACTIVE_CONFIG_NAME")
+        for cfg in cfgs:
+            if (cfg["name"] == env_cfg) if env_cfg else cfg.get("is_active"):
+                core = cfg.get("properties", {}).get("core", {})
+                src = "this shell" if env_cfg else "global default"
+                print(f"  config: {cfg['name']} ({src})  account: {core.get('account')}  project: {core.get('project')}")
+        adc = adc_info()
+        if adc["exists"]:
+            eq, src = effective_quota(adc)
+            print(f"  ADC: {adc.get('email') or '?'}  quota/billing project: {eq or '-'} ({src})")
+        else:
+            print("  ADC: none")
+    print(BOLD("OKD"))
+    if shutil.which("oc"):
+        cur = okd_current()
+        ctxs = okd_contexts()
+        ctx = next((c for c in ctxs if c["name"] == cur), None)
+        src = "this shell" if os.environ.get("KUBECONFIG") else "global default"
+        if ctx:
+            r = okd_check(ctx)
+            col = GREEN if r["status"] == "OK" else RED
+            print(f"  context: {ctx['alias']} ({src})  cluster: {ctx['server']}  namespace: {ctx['namespace'] or '-'}")
+            print(f"  {col(r['status'])}  user {r['user'] or '-'}  {r['note']}")
+        else:
+            print(f"  context: {cur or 'none'} ({src})  [not a token-based OpenShift context]")
+    print(BOLD("OCI"))
+    if shutil.which("oci"):
+        oprof = os.environ.get("OCI_CLI_PROFILE")
+        name = oprof or "DEFAULT"
+        p = oci_profiles().get(name)
+        if p:
+            r = oci_check(name, p)
+            col = GREEN if r["status"] == "OK" else RED
+            print(f"  profile: {name}{'' if oprof else ' (implicit)'}  [{p['kind']}]  region {p['region'] or '-'}")
+            print(f"  {col(r['status'])}  tenancy {r['ns'] or '-'} {oci_short(p['tenancy'])}  {r['note']}")
+        else:
+            print(f"  profile: {name}{'' if oprof else ' (implicit)'}  [not in {OCI_CONFIG}]")
+
+
+def adc_save(config):
+    if not ADC_FILE.exists():
+        sys.exit(f"no ADC file at {ADC_FILE}; run: gcloud auth application-default login")
+    dest_dir = GCLOUD_DIR / "adc"
+    dest_dir.mkdir(mode=0o700, exist_ok=True)
+    dest = dest_dir / f"{config}.json"
+    shutil.copy2(ADC_FILE, dest)
+    dest.chmod(0o600)
+    print(f"saved current ADC -> {dest}\nuse it with: gcpuse {config}")
+
+
+def adc_token_ok():
+    rc, tok, _ = run(["gcloud", "auth", "application-default", "print-access-token"], timeout=40)
+    return rc == 0 and bool(tok)
+
+
+def refresh(args):
+    """Run the right login command for every expired credential."""
+    dry = "--dry-run" in args
+    targets = [x for x in args if not x.startswith("--")]
+    plan = []      # (label, cmd, recheck)  recheck: callable -> bool
+    notes = []
+
+    # ---- AWS
+    if shutil.which("aws"):
+        profiles = aws_profiles()
+        names = sorted(profiles)
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            res = {r[0]: r for r in ex.map(lambda n: aws_check(n, profiles[n]), names)}
+        sso_seen = set()
+        for n in names:
+            p, r = profiles[n], res[n]
+            kind, status = r[1], r[2]
+            named = n in targets or f"aws:{n}" in targets
+            if targets and not named and not any(t in ("aws", "all") for t in targets):
+                continue
+            if kind == "console-login":
+                # root-capable login: only when named explicitly
+                if named and status != "OK":
+                    plan.append((f"AWS {n} (console login)", ["aws", "login", "--profile", n],
+                                 lambda n=n: aws_check(n, profiles[n])[2] == "OK"))
+                elif status != "OK":
+                    notes.append(f"AWS '{n}' needs login but is a root-capable profile: run `cloud-id refresh {n}` to refresh it")
+                continue
+            if status != "LOGIN":
+                if status in ("DEAD", "BAD", "NOCREDS"):
+                    if named:
+                        notes.append(f"AWS '{n}' is {status}: a login cannot fix it")
+                elif named:
+                    notes.append(f"AWS '{n}' is already OK")
+                continue
+            if kind == "sso":
+                sess = p.get("sso_session")
+                key = sess or n
+                if key in sso_seen:
+                    continue
+                sso_seen.add(key)
+                members = [m for m in names if (profiles[m].get("sso_session") or m) == key]
+                cmd = ["aws", "sso", "login", "--sso-session", sess] if sess else ["aws", "sso", "login", "--profile", n]
+                plan.append((f"AWS SSO ({key}; covers {', '.join(members)})", cmd,
+                             lambda n=n: aws_check(n, profiles[n])[2] == "OK"))
+    # ---- GCP
+    if shutil.which("gcloud"):
+        auths = gcloud_json(["auth", "list"]) or []
+        accounts = [a["account"] for a in auths]
+        want_gcp = (not targets) or any(t in ("gcp", "all") for t in targets)
+        with ThreadPoolExecutor(max_workers=4) as ex:
+            toks = dict(zip(accounts, ex.map(token_ok, accounts)))
+        for acct in accounts:
+            if not (want_gcp or acct in targets):
+                continue
+            st = toks[acct][0]
+            if st == "LOGIN":
+                plan.append((f"GCP account {acct}", ["gcloud", "auth", "login", acct],
+                             lambda a=acct: token_ok(a)[0] == "OK"))
+            elif acct in targets:
+                notes.append(f"GCP '{acct}' is {st}" + (": already OK" if st == "OK" else ""))
+        if ADC_FILE.exists() and (want_gcp or "adc" in targets) and not adc_token_ok():
+            plan.append(("GCP ADC (SDKs/Terraform; overwrites the global ADC file with the account you pick)",
+                         ["gcloud", "auth", "application-default", "login"], adc_token_ok))
+
+    # ---- OKD (oc login rewrites the global current-context: restore it afterwards)
+    post = {}
+    if shutil.which("oc"):
+        octx = okd_contexts()
+        if octx:
+            oplan, onotes = okd_plan(octx, okd_check_all(octx), targets)
+            notes += onotes
+            prev = run(["oc", "config", "current-context"], env={**os.environ, "KUBECONFIG": kube_base_chain()})[1]
+            for label, cmd, ctx in oplan:
+                plan.append((label, cmd, lambda ctx=ctx: okd_check(ctx)["status"] == "OK"))
+                if prev:
+                    post[label] = lambda prev=prev: run(["oc", "config", "use-context", prev],
+                                                        env={**os.environ, "KUBECONFIG": kube_base_chain()})
+
+    # ---- OCI (session profiles only)
+    if shutil.which("oci"):
+        oprofs = oci_profiles()
+        if oprofs:
+            oplan, onotes = oci_plan(oci_check_all(oprofs), targets, set(aws_profiles()) if shutil.which("aws") else set())
+            notes += onotes
+            for label, cmd, oname in oplan:
+                plan.append((label, cmd, lambda n=oname: oci_check(n, oci_profiles()[n])["status"] == "OK"))
+
+    if not plan:
+        print(GREEN("nothing to refresh") + " (no expired logins in scope)")
+        for nt in notes:
+            print(YELLOW("! ") + nt)
+        return 0
+
+    print(BOLD("refresh plan"))
+    for label, cmd, _ in plan:
+        print(f"  {label}\n    $ {' '.join(cmd)}")
+    for nt in notes:
+        print(YELLOW("! ") + nt)
+    if dry:
+        print(DIM("\n--dry-run: nothing executed"))
+        return 0
+
+    failed = 0
+    for label, cmd, ok in plan:
+        print(BOLD(f"\n>> {label}"))
+        try:
+            rc = subprocess.run(cmd).returncode  # inherits the terminal: browser/device-code prompts work
+        finally:
+            if label in post:
+                post[label]()
+        good = rc == 0 and ok()
+        print((GREEN("OK") if good else RED("STILL FAILING")) + f"  {label}")
+        failed += 0 if good else 1
+    return 1 if failed else 0
+
+
+def _die(msg, code=2):
+    print(RED("cloud-id run: ") + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def _resolve_okd(name, okd_ctxs):
+    cands = okd_lookup(name, okd_ctxs)
+    if not cands:
+        _die(f"unknown OKD identity '{name}' (aliases: {', '.join(sorted({c['alias'] for c in okd_ctxs})) or 'none'}; "
+             f"a full context name also works)")
+    if len({(c["server"], c["user"]) for c in cands}) > 1:
+        _die(f"OKD '{name}' is ambiguous: " + ", ".join(sorted(c["name"] for c in cands)))
+    return okd_pick(cands)
+
+
+def _resolve_identities(spec, profiles, cfgs, okd_ctxs=(), oci_profs=None):
+    """'acme-dev', 'gcp:acme-web', 'aws:acme-dev,okd:east' ->
+    {'aws': name|None, 'gcp': name|None, 'okd': context dict|None, 'oci': name|None}"""
+    oci_profs = oci_profs or {}
+    cfg_names = {c["name"] for c in cfgs}
+    out = {"aws": None, "gcp": None, "okd": None, "oci": None}
+    for part in [p.strip() for p in spec.split(",") if p.strip()]:
+        if part.startswith("okd:"):
+            ctx = _resolve_okd(part[4:], okd_ctxs)
+            if out["okd"] and out["okd"]["name"] != ctx["name"]:
+                _die(f"two different OKD identities requested ({out['okd']['alias']}, {ctx['alias']})")
+            out["okd"] = ctx
+            continue
+        if part.startswith("oci:"):
+            kind, name = "oci", part[4:]
+        elif part.startswith("aws:"):
+            kind, name = "aws", part[4:]
+        elif part.startswith("gcp:"):
+            kind, name = "gcp", part[4:]
+        else:
+            in_aws, in_gcp, in_okd = part in profiles, part in cfg_names, bool(okd_lookup(part, okd_ctxs))
+            hits = [k for k, v in (("aws", in_aws), ("gcp", in_gcp), ("okd", in_okd), ("oci", part in oci_profs)) if v]
+            if len(hits) > 1:
+                _die(f"'{part}' matches more than one cloud ({', '.join(hits)}): write " +
+                     " or ".join(f"{k}:{part}" for k in hits))
+            if not hits:
+                _die(f"unknown identity '{part}'.\n  AWS profiles: {', '.join(sorted(profiles))}\n"
+                     f"  GCP configs:  {', '.join(sorted(cfg_names))}\n"
+                     f"  OKD:          {', '.join(sorted({c['alias'] for c in okd_ctxs})) or 'none'}\n"
+                     f"  OCI profiles: {', '.join(sorted(oci_profs)) or 'none'}")
+            if hits[0] == "okd":
+                out["okd"] = _resolve_okd(part, okd_ctxs)
+                continue
+            kind, name = hits[0], part
+        if kind == "aws" and name not in profiles:
+            _die(f"unknown AWS profile '{name}' (have: {', '.join(sorted(profiles))})")
+        if kind == "oci" and name not in oci_profs:
+            _die(f"unknown OCI profile '{name}' (have: {', '.join(sorted(oci_profs)) or 'none'})")
+        if kind == "gcp" and name not in cfg_names:
+            _die(f"unknown GCP config '{name}' (have: {', '.join(sorted(cfg_names))})")
+        if out[kind] and out[kind] != name:
+            _die(f"two different {kind.upper()} identities requested ({out[kind]}, {name})")
+        out[kind] = name
+    if not (out["aws"] or out["gcp"] or out["okd"] or out["oci"]):
+        _die("no identity given")
+    return out
+
+
+def run_as(args):
+    """cloud-id run [--login] [--allow-break-glass] [--quiet] <identity[,identity]> [--] <command...>"""
+    login = allow_bg = quiet = False
+    i = 0
+    while i < len(args) and args[i].startswith("--") and args[i] != "--":
+        if args[i] == "--login":
+            login = True
+        elif args[i] == "--allow-break-glass":
+            allow_bg = True
+        elif args[i] == "--quiet":
+            quiet = True
+        else:
+            _die(f"unknown option {args[i]}")
+        i += 1
+    if i >= len(args):
+        _die("usage: cloud-id run [--login] [--allow-break-glass] [--quiet] <identity[,identity]> [--] <command...>")
+    spec = args[i]
+    rest = args[i + 1:]
+    if rest and rest[0] == "--":
+        rest = rest[1:]
+    if not rest:
+        _die("no command given")
+
+    profiles = aws_profiles() if shutil.which("aws") else {}
+    cfgs = gcloud_configs() if shutil.which("gcloud") else []
+    oprofs = oci_profiles() if shutil.which("oci") else {}
+    ids = _resolve_identities(spec, profiles, cfgs, okd_contexts() if shutil.which("oc") else [], oprofs)
+    env = dict(os.environ)
+    banner = []
+    notice = lambda m: print(m, file=sys.stderr)
+
+    # ---- AWS
+    if ids["aws"]:
+        name = ids["aws"]
+        r = aws_check(name, profiles[name])
+        if r[2] == "LOGIN" and login:
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                refresh([name])
+            r = aws_check(name, profiles[name])
+        if r[2] != "OK":
+            hint = f" ({r[5]})" if r[5] else ""
+            extra = "" if r[2] != "LOGIN" else f"; run `cloud-id refresh {name}` or pass --login"
+            _die(f"AWS profile '{name}' is {r[2]}{hint}{extra}", 1)
+        if (name in BG_AWS or r[4] == "ROOT USER") and not allow_bg:
+            _die(f"AWS profile '{name}' is a break-glass identity (root); pass --allow-break-glass if you really mean it", 1)
+        for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN",
+                  "AWS_SECURITY_TOKEN", "AWS_DEFAULT_PROFILE"):
+            env.pop(k, None)
+        env["AWS_PROFILE"] = name
+        banner.append(f"aws={name} ({r[4]}, account {r[3]})")
+
+    # ---- GCP
+    if ids["gcp"]:
+        name = ids["gcp"]
+        cfg = next(c for c in cfgs if c["name"] == name)
+        core = cfg.get("properties", {}).get("core", {})
+        acct, proj = core.get("account"), core.get("project")
+        if not acct:
+            _die(f"GCP config '{name}' has no account set", 1)
+        st, fix = token_ok(acct)
+        if st == "LOGIN" and login:
+            import contextlib
+            with contextlib.redirect_stdout(sys.stderr):
+                refresh([acct])
+            st, fix = token_ok(acct)
+        if st != "OK":
+            _die(f"GCP account {acct} (config '{name}') is {st}" +
+                 (f"; run `cloud-id refresh {acct}` or pass --login" if st == "LOGIN" else ""), 1)
+        if acct in BG_GCP and not allow_bg:
+            _die(f"GCP config '{name}' uses break-glass account {acct}; pass --allow-break-glass if you really mean it", 1)
+        for k in ("CLOUDSDK_CORE_ACCOUNT", "CLOUDSDK_CORE_PROJECT"):
+            env.pop(k, None)
+        env["CLOUDSDK_ACTIVE_CONFIG_NAME"] = name
+        if proj:
+            env["GOOGLE_CLOUD_QUOTA_PROJECT"] = proj   # quota/billing follows the project
+            env["GOOGLE_CLOUD_PROJECT"] = proj
+        else:
+            env.pop("GOOGLE_CLOUD_QUOTA_PROJECT", None)
+        saved_adc = GCLOUD_DIR / "adc" / f"{name}.json"
+        if saved_adc.exists():
+            env["GOOGLE_APPLICATION_CREDENTIALS"] = str(saved_adc)
+        else:
+            env.pop("GOOGLE_APPLICATION_CREDENTIALS", None)
+        banner.append(f"gcp={name} ({acct}, project {proj or '-'}, billing {proj or 'ADC default'})")
+
+    # ---- OKD
+    if ids["okd"]:
+        add, text = okd_prepare(ids["okd"], login, allow_bg)
+        env.update(add)
+        banner.append(text)
+
+    # ---- OCI
+    if ids["oci"]:
+        sets, pops, text = oci_prepare(ids["oci"], oprofs[ids["oci"]], login, allow_bg)
+        for k in pops:
+            env.pop(k, None)
+        env.update(sets)
+        banner.append(text)
+
+    if not quiet:
+        notice(DIM("cloud-id: running as " + "; ".join(banner)))
+    sys.stdout.flush()
+    try:
+        os.execvpe(rest[0], rest, env)   # replace this process: exit code, signals and TTY pass through
+    except FileNotFoundError:
+        _die(f"command not found: {rest[0]}", 127)
+    except PermissionError:
+        _die(f"permission denied: {rest[0]}", 126)
+
+
+def main():
+    a = sys.argv[1:]
+    cmd = a[0] if a else "status"
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    if cmd == "run":
+        run_as(a[1:])
+        return
+    if cmd == "refresh":
+        sys.exit(refresh(a[1:]))
+    if cmd == "whoami":
+        whoami()
+        return
+    if cmd == "adc-save":
+        if len(a) < 2:
+            sys.exit("usage: cloud-id adc-save <gcloud-config>")
+        adc_save(a[1])
+        return
+    if cmd == "okd-env":
+        # for `okduse` in cloud-id.zsh: validates the identity, prints the KUBECONFIG value only
+        allow = "--allow-break-glass" in a
+        names = [x for x in a[1:] if not x.startswith("--")]
+        if len(names) != 1:
+            sys.exit("usage: cloud-id okd-env [--allow-break-glass] <alias|context>")
+        ctx = _resolve_okd(names[0], okd_contexts())
+        add, _ = okd_prepare(ctx, False, allow)
+        print(add["KUBECONFIG"])
+        return
+    if cmd == "oci-env":
+        # for `ociuse` in cloud-id.zsh: validates the profile, prints export/unset lines only
+        allow = "--allow-break-glass" in a
+        names = [x for x in a[1:] if not x.startswith("--")]
+        if len(names) != 1:
+            sys.exit("usage: cloud-id oci-env [--allow-break-glass] <profile>")
+        oprofs = oci_profiles()
+        if names[0] not in oprofs:
+            _die(f"unknown OCI profile '{names[0]}' (have: {', '.join(sorted(oprofs)) or 'none'})")
+        sets, pops, _ = oci_prepare(names[0], oprofs[names[0]], False, allow)
+        import shlex
+        for k in pops:
+            print(f"unset {k}")
+        for k, v in sets.items():
+            print(f"export {k}={shlex.quote(v)}")
+        if "OCI_CLI_AUTH" not in sets:
+            print("unset OCI_CLI_AUTH")
+        return
+    warnings = []
+    if cmd in ("status", "aws"):
+        warnings += report_aws()
+    if cmd in ("status", "gcp"):
+        warnings += report_gcp()
+    if cmd in ("status", "okd"):
+        warnings += report_okd()
+    if cmd in ("status", "oci"):
+        warnings += report_oci()
+    if cmd not in ("status", "aws", "gcp", "okd", "oci"):
+        sys.exit(f"unknown command {cmd}; try --help")
+    print(BOLD("\n== WARNINGS =="))
+    if warnings:
+        for w in warnings:
+            print(YELLOW("! ") + w)
+    else:
+        print(GREEN("none"))
+
+
+if __name__ == "__main__":
+    main()

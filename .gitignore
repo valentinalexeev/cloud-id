@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+.venv/
+# real identity config lives in ~/.config/cloud-id/, never in the repo
+config/config.json
+*.json.local
+.pytest_cache/

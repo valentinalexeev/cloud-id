@@ -1,0 +1,24 @@
+{
+  "primary": {
+    "gcp": "you@example.com"
+  },
+  "breakglass": {
+    "aws": [
+      "admin"
+    ],
+    "gcp": [
+      "root-account@example.com"
+    ],
+    "okd": [
+      "kubeadmin-context-or-alias"
+    ],
+    "oci": [
+      "tenancy-admin-profile"
+    ]
+  },
+  "okd": {
+    "aliases": {
+      "prod": "namespace/api-cluster-example-com:6443/you"
+    }
+  }
+}
